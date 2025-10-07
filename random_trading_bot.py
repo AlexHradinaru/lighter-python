@@ -651,6 +651,61 @@ class LighterRandomTradingBot:
                 self.logger.info("Process lock released")
             except Exception as e:
                 self.logger.warning(f"Error releasing process lock: {e}")
+    
+    async def _compute_close_order_params(self, market_id: int, position_size_float: float, try_opposite_direction: bool = False) -> Optional[Dict]:
+        """Compute parameters needed to close a position consistently.
+
+        Returns a dict with: market_details, is_ask, base_amount_scaled, price_scaled, price_usd
+        or None if something can't be computed.
+        """
+        try:
+            market_details = await self._get_market_details(market_id)
+            if not market_details:
+                self.logger.error(f"Could not get market details for market {market_id}")
+                return None
+
+            # Determine close direction based on position size
+            # Positive size typically means long position -> need to sell (ask) to close
+            # Negative size typically means short position -> need to buy (bid) to close
+            # If try_opposite_direction is True, flip the direction (for retry attempts)
+            is_ask = position_size_float > 0
+            if try_opposite_direction:
+                is_ask = not is_ask
+                self.logger.debug(f"🔄 Retrying with OPPOSITE direction for {market_id}: size={position_size_float}, is_ask={is_ask} ({'SELL' if is_ask else 'BUY'} to close)")
+            else:
+                self.logger.debug(f"🔍 Close direction for {market_id}: size={position_size_float}, is_ask={is_ask} ({'SELL' if is_ask else 'BUY'} to close)")
+
+            # Get current market price for that side
+            price_result = await self._get_market_price(market_id, is_ask, market_details)
+            if price_result is None:
+                self.logger.error(f"Could not get price for closing in market {market_id}")
+                return None
+
+            price_scaled, price_usd = price_result
+
+            # Convert position size (float units) to scaled base amount expected by API
+            size_decimals = market_details.get('size_decimals', 0)
+            base_amount_scaled = int(abs(position_size_float) * (10 ** size_decimals))
+
+            if base_amount_scaled <= 0:
+                self.logger.warning(
+                    f"Computed base_amount_scaled is non-positive for market {market_id}; size_float={position_size_float}, size_decimals={size_decimals}"
+                )
+                return None
+            
+            # Add small buffer to ensure complete closure (1% extra)
+            base_amount_scaled = int(base_amount_scaled * 1.01)
+
+            return {
+                'market_details': market_details,
+                'is_ask': is_ask,
+                'base_amount_scaled': base_amount_scaled,
+                'price_scaled': price_scaled,
+                'price_usd': price_usd,
+            }
+        except Exception as e:
+            self.logger.error(f"Error computing close params for market {market_id}: {e}")
+            return None
         
     async def _close_position(self):
         """Close the current position"""
@@ -661,39 +716,89 @@ class LighterRandomTradingBot:
         
         try:
             self.logger.info(f"Closing position: {position['symbol']} {'SHORT' if position['is_ask'] else 'LONG'}")
-            
-            # Create opposite order to close position
-            market_details = await self._get_market_details(position['market_index'])
-            if not market_details:
-                self.logger.error(f"Could not get market details for closing position")
+
+            # Compute closing params using shared helper for consistency
+            # We know current position is scaled units already; we need float units to compute scaled consistently.
+            # Since we don't store float units, we will still use the runtime path's size but with fresh price and direction.
+            params = await self._compute_close_order_params(position['market_index'], 1.0)  # placeholder to fetch details
+            if not params:
                 return
-                
-            # Get current price for closing
-            price_result = await self._get_market_price(position['market_index'], not position['is_ask'], market_details)
+
+            # Overwrite with correct values for runtime close: use opposite direction and existing scaled base amount
+            is_ask_close = not position['is_ask']
+            market_details = params['market_details']
+            price_result = await self._get_market_price(position['market_index'], is_ask_close, market_details)
             if price_result is None:
                 self.logger.error(f"Could not get price for closing position")
                 return
-                
             price_scaled, price_usd = price_result
+
+            base_amount_scaled = position['size']
+            if base_amount_scaled <= 0:
+                self.logger.warning("Position size is non-positive; skipping close")
+                return
+
             client_order_index = int(time.time() * 1000) % 1000000
-            
-            # Place closing order (opposite direction)
+
             created_order, tx_hash, error = await self.client.create_market_order(
                 market_index=position['market_index'],
                 client_order_index=client_order_index,
-                base_amount=position['size'],
+                base_amount=base_amount_scaled,
                 avg_execution_price=price_scaled,
-                is_ask=not position['is_ask'],  # Opposite direction
-                reduce_only=True  # This closes the position
+                is_ask=is_ask_close,
+                reduce_only=True
             )
-            
+
             if error:
                 self.logger.error(f"Failed to close position: {error}")
                 return
-                
-            self.logger.info(f"Position closed successfully! TX: {tx_hash.tx_hash if tx_hash else 'N/A'}")
-            self.position_manager.close_position()
+
+            self.logger.info(f"Order placed for closing position. TX: {tx_hash.tx_hash if tx_hash else 'N/A'}")
             
+            # Wait a moment and verify the position is actually closed
+            await asyncio.sleep(2)
+            
+            # Check if position is still open by querying account
+            try:
+                account_api = lighter.AccountApi(self.api_client)
+                verification_response = await account_api.account(by="index", value=str(ACCOUNT_INDEX))
+                if hasattr(verification_response, 'accounts') and verification_response.accounts:
+                    verification_account = verification_response.accounts[0]
+                    if hasattr(verification_account, 'positions') and verification_account.positions:
+                        remaining_positions = [pos for pos in verification_account.positions 
+                                             if pos.market_id == position['market_index'] and abs(float(pos.position)) > 1e-6]
+                        
+                        if remaining_positions:
+                            self.logger.warning(f"⚠️  Position {position['symbol']} still open after first attempt. Trying opposite direction...")
+                            
+                            # Try opposite direction
+                            params_opposite = await self._compute_close_order_params(position['market_index'], 1.0, try_opposite_direction=True)
+                            if params_opposite:
+                                client_order_index = int(time.time() * 1000) % 1000000
+                                created_order, tx_hash, error = await self.client.create_market_order(
+                                    market_index=position['market_index'],
+                                    client_order_index=client_order_index,
+                                    base_amount=position['size'],
+                                    avg_execution_price=params_opposite['price_scaled'],
+                                    is_ask=params_opposite['is_ask'],
+                                    reduce_only=True
+                                )
+                                
+                                if error:
+                                    self.logger.error(f"❌ Opposite direction also failed for {position['symbol']}: {error}")
+                                else:
+                                    self.logger.info(f"✅ Successfully closed position in {position['symbol']} with opposite direction. TX: {tx_hash.tx_hash if tx_hash else 'N/A'}")
+                                    self.position_manager.close_position()
+                            else:
+                                self.logger.error(f"❌ Could not compute opposite direction params for {position['symbol']}")
+                        else:
+                            self.logger.info(f"✅ Position {position['symbol']} successfully closed!")
+                            self.position_manager.close_position()
+            except Exception as e:
+                self.logger.warning(f"Could not verify position closure: {e}")
+                # Assume it worked and clear the position manager
+                self.position_manager.close_position()
+
         except Exception as e:
             self.logger.error(f"Error closing position: {e}")
         
@@ -730,65 +835,148 @@ class LighterRandomTradingBot:
                         self.logger.debug(f"   Position {i}: {pos.symbol} (Market {pos.market_id}) Size: {pos.position}")
                     
                     # Filter for positions with non-zero size (position field contains the size as string)
-                    # Use a small threshold to handle floating point precision issues
-                    open_positions = [pos for pos in account.positions if abs(float(pos.position)) > 1e-10]
+                    # Use a more reasonable threshold to handle floating point precision issues
+                    # BTC positions like 0.00084 should be considered open
+                    open_positions = [pos for pos in account.positions if abs(float(pos.position)) > 1e-6]
                     
                     if open_positions:
-                        self.logger.warning(f"⚠️  Found {len(open_positions)} open position(s). Closing all positions before starting...")
+                        self.logger.warning(f"⚠️  Found {len(open_positions)} open position(s). Closing before starting...")
                         self.logger.info(f"📋 Open positions to close:")
                         for i, pos in enumerate(open_positions):
                             self.logger.info(f"   {i+1}. {pos.symbol} (Market {pos.market_id}) Size: {pos.position}")
-                        
-                        for position in open_positions:
+
+                        # If exactly one open position and single-position mode, seed PositionManager and reuse runtime close
+                        if SINGLE_POSITION_MODE and len(open_positions) == 1:
+                            pos = open_positions[0]
                             try:
-                                # Get market details for this position
-                                market_details = await self._get_market_details(position.market_id)
-                                if not market_details:
-                                    self.logger.error(f"❌ Could not get market details for position in market {position.market_id}")
-                                    continue
-                                
-                                # Determine if we need to buy or sell to close
-                                position_size_float = float(position.position)
-                                is_ask = position_size_float > 0  # If we have positive size, we need to sell (ask) to close
-                                
-                                # Get current market price for closing
-                                price_result = await self._get_market_price(position.market_id, is_ask, market_details)
-                                if price_result is None:
-                                    self.logger.error(f"❌ Could not get price for closing position in market {position.market_id}")
-                                    continue
-                                
-                                price_scaled, price_usd = price_result
-                                
-                                # Convert position size to the correct format for the API
-                                size_decimals = market_details.get('size_decimals', 0)
-                                position_size_scaled = int(abs(position_size_float) * (10 ** size_decimals))
-                                
-                                self.logger.info(f"🔄 Closing existing position: {position.symbol} Market {position.market_id}, Size {abs(position_size_float)}, Price ${price_usd:.2f}")
-                                
-                                # Generate unique client order index
-                                client_order_index = int(time.time() * 1000) % 1000000
-                                
-                                # Place market order to close position
-                                created_order, tx_hash, error = await self.client.create_market_order(
-                                    market_index=position.market_id,
-                                    client_order_index=client_order_index,
-                                    base_amount=position_size_scaled,
-                                    avg_execution_price=price_scaled,
-                                    is_ask=is_ask,
-                                    reduce_only=True  # This ensures we're closing, not opening new positions
-                                )
-                                
-                                if error:
-                                    self.logger.error(f"❌ Failed to close position in {position.symbol}: {error}")
+                                position_size_float = float(pos.position)
+                                computed = await self._compute_close_order_params(pos.market_id, position_size_float)
+                                if not computed:
+                                    self.logger.warning("Could not compute close params for single existing position; falling back to direct close")
                                 else:
-                                    self.logger.info(f"✅ Successfully closed position in {position.symbol}. TX: {tx_hash.tx_hash if tx_hash else 'N/A'}")
-                                    
+                                    # Seed PositionManager with reconstructed open state so _close_position can be used
+                                    original_is_ask = position_size_float < 0  # negative means short exposure originally (ask when opened)
+                                    size_decimals = computed['market_details'].get('size_decimals', 0)
+                                    # Reconstruct scaled base amount that would have been used when opened
+                                    base_amount_scaled_open = int(abs(position_size_float) * (10 ** size_decimals))
+                                    if base_amount_scaled_open > 0:
+                                        self.position_manager.open_position(
+                                            market_symbol=pos.symbol,
+                                            market_index=pos.market_id,
+                                            is_ask=original_is_ask,
+                                            size=base_amount_scaled_open,
+                                            tx_hash="startup-seeded"
+                                        )
+                                        await self._close_position()
+                                        # Proceed to verification below
+                                        open_positions = []
+                                    else:
+                                        self.logger.warning("Computed open size scaled is non-positive; skipping seeding and using direct close path")
                             except Exception as e:
-                                self.logger.error(f"❌ Error closing position in {position.symbol}: {e}")
+                                self.logger.warning(f"Failed to seed PositionManager for existing position: {e}")
+
+                        # If more than one open position or seeding failed, close directly using shared helper
+                        if open_positions:
+                            for position in open_positions:
+                                try:
+                                    position_size_float = float(position.position)
+                                    
+                                    # Debug: Log market details for this position
+                                    market_details = await self._get_market_details(position.market_id)
+                                    if market_details:
+                                        self.logger.debug(f"🔍 Market details for {position.symbol}: size_decimals={market_details.get('size_decimals', 0)}")
+                                        size_decimals = market_details.get('size_decimals', 0)
+                                        computed_scaled_size = int(abs(position_size_float) * (10 ** size_decimals))
+                                        self.logger.debug(f"🔍 Position {position.symbol}: raw={position_size_float}, scaled={computed_scaled_size}, decimals={size_decimals}")
+                                    
+                                    # Try closing with normal direction first
+                                    params = await self._compute_close_order_params(position.market_id, position_size_float)
+                                    if not params:
+                                        continue
+
+                                    self.logger.info(
+                                        f"🔄 Closing existing position: {position.symbol} Market {position.market_id}, Size {abs(position_size_float)}, Price ${params['price_usd']:.2f}, ScaledSize {params['base_amount_scaled']}"
+                                    )
+
+                                    client_order_index = int(time.time() * 1000) % 1000000
+
+                                    created_order, tx_hash, error = await self.client.create_market_order(
+                                        market_index=position.market_id,
+                                        client_order_index=client_order_index,
+                                        base_amount=params['base_amount_scaled'],
+                                        avg_execution_price=params['price_scaled'],
+                                        is_ask=params['is_ask'],
+                                        reduce_only=True
+                                    )
+
+                                    if error:
+                                        self.logger.warning(f"⚠️  First close attempt failed for {position.symbol}: {error}")
+                                        self.logger.info(f"🔄 Trying opposite direction for {position.symbol}...")
+                                        
+                                        # Try opposite direction
+                                        params_opposite = await self._compute_close_order_params(position.market_id, position_size_float, try_opposite_direction=True)
+                                        if params_opposite:
+                                            client_order_index = int(time.time() * 1000) % 1000000
+                                            created_order, tx_hash, error = await self.client.create_market_order(
+                                                market_index=position.market_id,
+                                                client_order_index=client_order_index,
+                                                base_amount=params_opposite['base_amount_scaled'],
+                                                avg_execution_price=params_opposite['price_scaled'],
+                                                is_ask=params_opposite['is_ask'],
+                                                reduce_only=True
+                                            )
+                                            
+                                            if error:
+                                                self.logger.error(f"❌ Both close attempts failed for {position.symbol}: {error}")
+                                            else:
+                                                self.logger.info(f"✅ Successfully closed position in {position.symbol} with opposite direction. TX: {tx_hash.tx_hash if tx_hash else 'N/A'}")
+                                        else:
+                                            self.logger.error(f"❌ Could not compute opposite direction params for {position.symbol}")
+                                    else:
+                                        self.logger.info(f"✅ Order placed for {position.symbol}. TX: {tx_hash.tx_hash if tx_hash else 'N/A'}")
+                                        
+                                        # Wait a moment and verify the position is actually closed
+                                        await asyncio.sleep(2)
+                                        
+                                        # Check if position is still open
+                                        verification_response = await account_api.account(by="index", value=str(ACCOUNT_INDEX))
+                                        if hasattr(verification_response, 'accounts') and verification_response.accounts:
+                                            verification_account = verification_response.accounts[0]
+                                            if hasattr(verification_account, 'positions') and verification_account.positions:
+                                                remaining_positions = [pos for pos in verification_account.positions 
+                                                                     if pos.market_id == position.market_id and abs(float(pos.position)) > 1e-6]
+                                                
+                                                if remaining_positions:
+                                                    self.logger.warning(f"⚠️  Position {position.symbol} still open after first attempt. Trying opposite direction...")
+                                                    
+                                                    # Try opposite direction
+                                                    params_opposite = await self._compute_close_order_params(position.market_id, position_size_float, try_opposite_direction=True)
+                                                    if params_opposite:
+                                                        client_order_index = int(time.time() * 1000) % 1000000
+                                                        created_order, tx_hash, error = await self.client.create_market_order(
+                                                            market_index=position.market_id,
+                                                            client_order_index=client_order_index,
+                                                            base_amount=params_opposite['base_amount_scaled'],
+                                                            avg_execution_price=params_opposite['price_scaled'],
+                                                            is_ask=params_opposite['is_ask'],
+                                                            reduce_only=True
+                                                        )
+                                                        
+                                                        if error:
+                                                            self.logger.error(f"❌ Opposite direction also failed for {position.symbol}: {error}")
+                                                        else:
+                                                            self.logger.info(f"✅ Successfully closed position in {position.symbol} with opposite direction. TX: {tx_hash.tx_hash if tx_hash else 'N/A'}")
+                                                    else:
+                                                        self.logger.error(f"❌ Could not compute opposite direction params for {position.symbol}")
+                                                else:
+                                                    self.logger.info(f"✅ Position {position.symbol} successfully closed!")
+
+                                except Exception as e:
+                                    self.logger.error(f"❌ Error closing position in {position.symbol}: {e}")
                         
-                        # Wait a moment for all positions to be closed
-                        self.logger.info("⏳ Waiting 5 seconds for positions to be fully closed...")
-                        await asyncio.sleep(5)
+                        # Wait longer for positions to be closed (10 seconds instead of 5)
+                        self.logger.info("⏳ Waiting 10 seconds for positions to be fully closed...")
+                        await asyncio.sleep(10)
                         
                         # Verify all positions are closed
                         self.logger.info("🔍 Verifying all positions are closed...")
@@ -801,7 +989,7 @@ class LighterRandomTradingBot:
                                 for i, pos in enumerate(verification_account.positions):
                                     self.logger.debug(f"   Position {i}: {pos.symbol} (Market {pos.market_id}) Size: {pos.position}")
                                 
-                                remaining_positions = [pos for pos in verification_account.positions if abs(float(pos.position)) > 1e-10]
+                                remaining_positions = [pos for pos in verification_account.positions if abs(float(pos.position)) > 1e-6]
                                 if remaining_positions:
                                     self.logger.warning(f"⚠️  {len(remaining_positions)} position(s) still open after closing attempts")
                                     self.logger.warning(f"📋 Remaining open positions:")
@@ -812,45 +1000,59 @@ class LighterRandomTradingBot:
                                     self.logger.info("🔄 Attempting to close remaining positions...")
                                     for position in remaining_positions:
                                         try:
-                                            # Get market details for this position
-                                            market_details = await self._get_market_details(position.market_id)
-                                            if not market_details:
-                                                self.logger.error(f"❌ Could not get market details for remaining position in market {position.market_id}")
-                                                continue
-                                            
-                                            # Determine if we need to buy or sell to close
                                             position_size_float = float(position.position)
-                                            is_ask = position_size_float > 0  # If we have positive size, we need to sell (ask) to close
                                             
-                                            # Get current market price for closing
-                                            price_result = await self._get_market_price(position.market_id, is_ask, market_details)
-                                            if price_result is None:
-                                                self.logger.error(f"❌ Could not get price for closing remaining position in market {position.market_id}")
+                                            # Debug: Log market details for this position
+                                            market_details = await self._get_market_details(position.market_id)
+                                            if market_details:
+                                                self.logger.debug(f"🔍 Retry - Market details for {position.symbol}: size_decimals={market_details.get('size_decimals', 0)}")
+                                                size_decimals = market_details.get('size_decimals', 0)
+                                                computed_scaled_size = int(abs(position_size_float) * (10 ** size_decimals))
+                                                self.logger.debug(f"🔍 Retry - Position {position.symbol}: raw={position_size_float}, scaled={computed_scaled_size}, decimals={size_decimals}")
+                                            
+                                            # Try closing with normal direction first
+                                            params = await self._compute_close_order_params(position.market_id, position_size_float)
+                                            if not params:
                                                 continue
-                                            
-                                            price_scaled, price_usd = price_result
-                                            
-                                            # Convert position size to the correct format for the API
-                                            size_decimals = market_details.get('size_decimals', 0)
-                                            position_size_scaled = int(abs(position_size_float) * (10 ** size_decimals))
-                                            
-                                            self.logger.info(f"🔄 Closing remaining position: {position.symbol} Market {position.market_id}, Size {abs(position_size_float)}, Price ${price_usd:.2f}")
-                                            
-                                            # Generate unique client order index
+
+                                            self.logger.info(
+                                                f"🔄 Closing remaining position: {position.symbol} Market {position.market_id}, Size {abs(position_size_float)}, Price ${params['price_usd']:.2f}, ScaledSize {params['base_amount_scaled']}"
+                                            )
+
                                             client_order_index = int(time.time() * 1000) % 1000000
-                                            
-                                            # Place market order to close position
+
                                             created_order, tx_hash, error = await self.client.create_market_order(
                                                 market_index=position.market_id,
                                                 client_order_index=client_order_index,
-                                                base_amount=position_size_scaled,
-                                                avg_execution_price=price_scaled,
-                                                is_ask=is_ask,
-                                                reduce_only=True  # This ensures we're closing, not opening new positions
+                                                base_amount=params['base_amount_scaled'],
+                                                avg_execution_price=params['price_scaled'],
+                                                is_ask=params['is_ask'],
+                                                reduce_only=True
                                             )
-                                            
+
                                             if error:
-                                                self.logger.error(f"❌ Failed to close remaining position in {position.symbol}: {error}")
+                                                self.logger.warning(f"⚠️  First close attempt failed for remaining {position.symbol}: {error}")
+                                                self.logger.info(f"🔄 Trying opposite direction for remaining {position.symbol}...")
+                                                
+                                                # Try opposite direction
+                                                params_opposite = await self._compute_close_order_params(position.market_id, position_size_float, try_opposite_direction=True)
+                                                if params_opposite:
+                                                    client_order_index = int(time.time() * 1000) % 1000000
+                                                    created_order, tx_hash, error = await self.client.create_market_order(
+                                                        market_index=position.market_id,
+                                                        client_order_index=client_order_index,
+                                                        base_amount=params_opposite['base_amount_scaled'],
+                                                        avg_execution_price=params_opposite['price_scaled'],
+                                                        is_ask=params_opposite['is_ask'],
+                                                        reduce_only=True
+                                                    )
+                                                    
+                                                    if error:
+                                                        self.logger.error(f"❌ Both close attempts failed for remaining {position.symbol}: {error}")
+                                                    else:
+                                                        self.logger.info(f"✅ Successfully closed remaining position in {position.symbol} with opposite direction. TX: {tx_hash.tx_hash if tx_hash else 'N/A'}")
+                                                else:
+                                                    self.logger.error(f"❌ Could not compute opposite direction params for remaining {position.symbol}")
                                             else:
                                                 self.logger.info(f"✅ Successfully closed remaining position in {position.symbol}. TX: {tx_hash.tx_hash if tx_hash else 'N/A'}")
                                                 
